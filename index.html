@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Need for Speed: Street Velocity</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <link href="https://cdn.jsdelivr.net/npm/fontsource-roboto@4.0.0/index.css" rel="stylesheet">
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Roboto', sans-serif; touch-action: none; }
+        .glow-text { text-shadow: 0 0 10px rgba(0, 255, 255, 0.8), 0 0 20px rgba(0, 255, 255, 0.4); }
+        .neon-border { box-shadow: 0 0 5px #0ff, 0 0 10px #0ff inset; }
+        .scanline {
+            width: 100%; height: 100px; z-index: 10;
+            background: linear-gradient(0deg, rgba(0,0,0,0) 0%, rgba(255, 255, 255, 0.1) 50%, rgba(0,0,0,0) 100%);
+            opacity: 0.1; position: absolute; bottom: 100%;
+            animation: scanline 10s linear infinite; pointer-events: none;
+        }
+        @keyframes scanline { 0% { bottom: 100%; } 100% { bottom: -100px; } }
+        .btn-press:active { transform: scale(0.95); }
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 5px; }
+        ::-webkit-scrollbar-track { background: #111; }
+        ::-webkit-scrollbar-thumb { background: #0ff; border-radius: 5px; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        // --- AUDIO SYSTEM (Synthesizer) ---
+        const AudioSys = {
+            ctx: null,
+            init: () => {
+                if (!AudioSys.ctx) AudioSys.ctx = new (window.AudioContext || window.webkitAudioContext)();
+            },
+            playTone: (freq, type, duration) => {
+                if (!AudioSys.ctx) return;
+                const osc = AudioSys.ctx.createOscillator();
+                const gain = AudioSys.ctx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, AudioSys.ctx.currentTime);
+                gain.gain.setValueAtTime(0.1, AudioSys.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, AudioSys.ctx.currentTime + duration);
+                osc.connect(gain);
+                gain.connect(AudioSys.ctx.destination);
+                osc.start();
+                osc.stop(AudioSys.ctx.currentTime + duration);
+            },
+            playBoost: () => AudioSys.playTone(600, 'sawtooth', 0.5),
+            playCrash: () => AudioSys.playTone(100, 'square', 0.3),
+            playGameOver: () => {
+                AudioSys.playTone(300, 'sawtooth', 0.5);
+                setTimeout(() => AudioSys.playTone(200, 'sawtooth', 0.5), 200);
+                setTimeout(() => AudioSys.playTone(100, 'sawtooth', 1.0), 400);
+            }
+        };
+
+        // --- CAR MODELS (Procedural Three.js) ---
+        const createCarMesh = (type, color, isWeapon = false) => {
+            const group = new THREE.Group();
+            const material = new THREE.MeshStandardMaterial({ 
+                color: color, 
+                roughness: 0.2, 
+                metalness: 0.8,
+                emissive: isWeapon ? 0x550000 : 0x000000
+            });
+            const glassMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.1, metalness: 0.9 });
+            const lightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+            const tailLightMat = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+
+            // Chassis
+            let chassisGeo;
+            if (type === 'supercar') chassisGeo = new THREE.BoxGeometry(1.8, 0.5, 4);
+            else if (type === 'suv') chassisGeo = new THREE.BoxGeometry(2, 0.8, 4.2);
+            else if (type === 'weapon') chassisGeo = new THREE.BoxGeometry(2.2, 1.0, 4.5); // Tanky
+            else chassisGeo = new THREE.BoxGeometry(1.8, 0.6, 4); // Sedan
+
+            const chassis = new THREE.Mesh(chassisGeo, material);
+            chassis.position.y = 0.5;
+            group.add(chassis);
+
+            // Cabin
+            const cabinGeo = new THREE.BoxGeometry(1.6, 0.4, 2.5);
+            const cabin = new THREE.Mesh(cabinGeo, glassMat);
+            cabin.position.y = 0.9;
+            cabin.position.z = -0.2;
+            group.add(cabin);
+
+            // Wheels
+            const wheelGeo = new THREE.CylinderGeometry(0.35, 0.35, 0.3, 16);
+            const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111111 });
+            const positions = [
+                [-1, 0.35, 1.2], [1, 0.35, 1.2], [-1, 0.35, -1.2], [1, 0.35, -1.2]
+            ];
+            positions.forEach(pos => {
+                const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+                wheel.rotation.z = Math.PI / 2;
+                wheel.position.set(...pos);
+                group.add(wheel);
+            });
+
+            // Headlights
+            const hlGeo = new THREE.BoxGeometry(0.4, 0.1, 0.1);
+            const hlLeft = new THREE.Mesh(hlGeo, lightMat);
+            hlLeft.position.set(-0.6, 0.5, 2.01);
+            const hlRight = new THREE.Mesh(hlGeo, lightMat);
+            hlRight.position.set(0.6, 0.5, 2.01);
+            group.add(hlLeft, hlRight);
+
+            // Headlight Beams (Spotlights)
+            const spotL = new THREE.SpotLight(0xffffff, 2, 50, 0.5, 0.5, 1);
+            spotL.position.set(-0.6, 0.5, 1.8);
+            spotL.target.position.set(-0.6, 0, 10);
+            group.add(spotL);
+            group.add(spotL.target);
+
+            const spotR = new THREE.SpotLight(0xffffff, 2, 50, 0.5, 0.5, 1);
+            spotR.position.set(0.6, 0.5, 1.8);
+            spotR.target.position.set(0.6, 0, 10);
+            group.add(spotR);
+            group.add(spotR.target);
+
+            // Taillights
+            const tlGeo = new THREE.BoxGeometry(0.4, 0.1, 0.1);
+            const tlLeft = new THREE.Mesh(tlGeo, tailLightMat);
+            tlLeft.position.set(-0.6, 0.5, -2.01);
+            const tlRight = new THREE.Mesh(tlGeo, tailLightMat);
+            tlRight.position.set(0.6, 0.5, -2.01);
+            group.add(tlLeft, tlRight);
+
+            // Weapon Specifics
+            if (isWeapon) {
+                const spikeGeo = new THREE.ConeGeometry(0.2, 0.5, 4);
+                const spikeMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 1 });
+                const spike = new THREE.Mesh(spikeGeo, spikeMat);
+                spike.rotation.x = Math.PI / 2;
+                spike.position.set(0, 0.8, 2.2);
+                group.add(spike);
+                
+                // Armor plates
+                const armorGeo = new THREE.BoxGeometry(2.4, 0.2, 1);
+                const armor = new THREE.Mesh(armorGeo, new THREE.MeshStandardMaterial({color: 0x222222}));
+                armor.position.set(0, 0.6, 1.5);
+                group.add(armor);
+            }
+
+            return group;
+        };
+
+        // --- INTRO SCREEN ---
+        const IntroScreen = ({ onStart }) => {
+            const [swipeStart, setSwipeStart] = useState(null);
+            const bgImage = "https://image.qwenlm.ai/public_source/7f233c57-9ae6-43ea-98a1-097b05bb0a60/1a361b698-5e7d-4f4f-9c12-f9924f31e508.png";
+
+            const handleTouchStart = (e) => setSwipeStart(e.touches[0].clientY);
+            const handleTouchEnd = (e) => {
+                if (!swipeStart) return;
+                const diff = swipeStart - e.changedTouches[0].clientY;
+                if (diff > 50) { // Swipe Up
+                    AudioSys.init();
+                    AudioSys.playBoost();
+                    onStart();
+                }
+                setSwipeStart(null);
+            };
+
+            return (
+                <div 
+                    className="relative w-full h-screen bg-cover bg-center flex flex-col items-center justify-end pb-20 select-none"
+                    style={{ backgroundImage: `url(${bgImage})` }}
+                    onTouchStart={handleTouchStart}
+                    onTouchEnd={handleTouchEnd}
+                >
+                    <div className="absolute inset-0 bg-black/30"></div>
+                    <div className="scanline"></div>
+                    
+                    {/* Animated Start Button Hint */}
+                    <div className="z-10 animate-bounce mb-4 text-white text-sm font-bold tracking-widest opacity-80">
+                        SWIPE UP TO START
+                    </div>
+                    
+                    {/* Fallback Click for Desktop */}
+                    <button 
+                        onClick={() => { AudioSys.init(); AudioSys.playBoost(); onStart(); }}
+                        className="z-10 px-12 py-4 bg-cyan-500/20 backdrop-blur-md border-2 border-cyan-400 text-cyan-100 text-2xl font-bold rounded-full shadow-[0_0_20px_rgba(34,211,238,0.6)] hover:bg-cyan-400 hover:text-black transition-all duration-300 btn-press hidden md:block"
+                    >
+                        CLICK TO START
+                    </button>
+                </div>
+            );
+        };
+
+        // --- MAIN MENU ---
+        const MainMenu = ({ onStartGame, settings, setSettings }) => {
+            const [activeTab, setActiveTab] = useState('car');
+            const previewRef = useRef(null);
+            const carMeshRef = useRef(null);
+
+            // Mini 3D Viewer for Car Select
+            useEffect(() => {
+                if (!previewRef.current) return;
+                const scene = new THREE.Scene();
+                scene.background = new THREE.Color(0x1a1a1a);
+                const camera = new THREE.PerspectiveCamera(45, previewRef.current.clientWidth / previewRef.current.clientHeight, 0.1, 100);
+                camera.position.set(3, 2, 4);
+                camera.lookAt(0, 0.5, 0);
+                
+                const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+                renderer.setSize(previewRef.current.clientWidth, previewRef.current.clientHeight);
+                previewRef.current.appendChild(renderer.domElement);
+
+                const light = new THREE.DirectionalLight(0xffffff, 1);
+                light.position.set(5, 5, 5);
+                scene.add(light);
+                scene.add(new THREE.AmbientLight(0x404040));
+
+                // Grid
+                const grid = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
+                scene.add(grid);
+
+                // Create Car
+                if (carMeshRef.current) scene.remove(carMeshRef.current);
+                const isWeapon = settings.scoreUnlocked && settings.carType === 'weapon';
+                const newCar = createCarMesh(settings.carType, settings.carColor, isWeapon);
+                carMeshRef.current = newCar;
+                scene.add(newCar);
+
+                const animate = () => {
+                    requestAnimationFrame(animate);
+                    if (newCar) newCar.rotation.y += 0.01;
+                    renderer.render(scene, camera);
+                };
+                animate();
+
+                return () => {
+                    if (previewRef.current) previewRef.current.innerHTML = '';
+                };
+            }, [settings.carType, settings.carColor, settings.scoreUnlocked]);
+
+            const cars = [
+                { id: 'sedan', name: 'Street Sedan', speed: 70, handle: 80, boost: 60 },
+                { id: 'supercar', name: 'Neon Racer', speed: 90, handle: 70, boost: 80 },
+                { id: 'suv', name: 'Heavy Hitter', speed: 60, handle: 50, boost: 90 },
+                { id: 'weapon', name: 'TANK-X (Locked)', speed: 100, handle: 40, boost: 100, locked: true }
+            ];
+
+            const weathers = [
+                { id: 'night', label: '🌙 Night', color: '#050510' },
+                { id: 'rain', label: '🌧 Rain', color: '#1a1a2e' },
+                { id: 'snow', label: '❄ Snow', color: '#e0e0e0' },
+                { id: 'sunset', label: '🌇 Sunset', color: '#2a1a1a' }
+            ];
+
+            const difficulties = [
+                { id: 'easy', label: 'Easy', mult: 0.8 },
+                { id: 'medium', label: 'Medium', mult: 1.0 },
+                { id: 'hard', label: 'Hard', mult: 1.5 }
+            ];
+
+            return (
+                <div className="w-full h-screen bg-gray-900 text-white flex flex-col overflow-hidden">
+                    {/* Header */}
+                    <div className="p-4 bg-gray-800 shadow-lg z-10 flex justify-between items-center">
+                        <h1 className="text-xl font-bold text-cyan-400 glow-text">STREET VELOCITY</h1>
+                        <div className="text-xs text-gray-400">v1.0</div>
+                    </div>
+
+                    {/* 3D Preview Area */}
+                    <div className="h-48 w-full bg-gradient-to-b from-gray-800 to-gray-900 relative" ref={previewRef}></div>
+
+                    {/* Tabs */}
+                    <div className="flex justify-around bg-gray-800 py-2 border-t border-gray-700">
+                        <button onClick={() => setActiveTab('car')} className={`flex-1 py-2 text-sm font-bold ${activeTab === 'car' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-gray-400'}`}>CAR</button>
+                        <button onClick={() => setActiveTab('weather')} className={`flex-1 py-2 text-sm font-bold ${activeTab === 'weather' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-gray-400'}`}>ENV</button>
+                        <button onClick={() => setActiveTab('diff')} className={`flex-1 py-2 text-sm font-bold ${activeTab === 'diff' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-gray-400'}`}>DIFF</button>
+                    </div>
+
+                    {/* Content */}
+                    <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                        
+                        {activeTab === 'car' && (
+                            <div className="space-y-4">
+                                <div className="grid grid-cols-2 gap-2">
+                                    {cars.map(car => (
+                                        <button 
+                                            key={car.id}
+                                            disabled={car.locked && !settings.scoreUnlocked}
+                                            onClick={() => setSettings({...settings, carType: car.id})}
+                                            className={`p-3 rounded border text-left transition-all ${settings.carType === car.id ? 'border-cyan-400 bg-cyan-900/30' : 'border-gray-700 bg-gray-800'} ${car.locked && !settings.scoreUnlocked ? 'opacity-50 cursor-not-allowed' : ''}`}
+                                        >
+                                            <div className="font-bold text-sm">{car.name}</div>
+                                            {car.locked && !settings.scoreUnlocked && <div className="text-xs text-red-400">Reach 100 Score</div>}
+                                        </button>
+                                    ))}
+                                </div>
+                                
+                                {!cars.find(c => c.id === settings.carType).locked || settings.scoreUnlocked ? (
+                                    <div className="bg-gray-800 p-4 rounded border border-gray-700">
+                                        <label className="text-xs text-gray-400 uppercase">Paint Color</label>
+                                        <div className="flex gap-2 mt-2">
+                                            {['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ffffff', '#000000'].map(c => (
+                                                <button 
+                                                    key={c} 
+                                                    onClick={() => setSettings({...settings, carColor: c})}
+                                                    className={`w-8 h-8 rounded-full border-2 ${settings.carColor === c ? 'border-white scale-110' : 'border-transparent'}`}
+                                                    style={{ backgroundColor: c }}
+                                                />
+                                            ))}
+                                        </div>
+                                        <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs">
+                                            <div className="bg-gray-700 p-2 rounded">SPD: {cars.find(c => c.id === settings.carType).speed}</div>
+                                            <div className="bg-gray-700 p-2 rounded">HND: {cars.find(c => c.id === settings.carType).handle}</div>
+                                            <div className="bg-gray-700 p-2 rounded">BST: {cars.find(c => c.id === settings.carType).boost}</div>
+                                        </div>
+                                    </div>
+                                ) : null}
+                            </div>
+                        )}
+
+                        {activeTab === 'weather' && (
+                            <div className="grid grid-cols-2 gap-3">
+                                {weathers.map(w => (
+                                    <button 
+                                        key={w.id}
+                                        onClick={() => setSettings({...settings, weather: w.id})}
+                                        className={`p-4 rounded border flex flex-col items-center justify-center gap-2 ${settings.weather === w.id ? 'border-cyan-400 bg-cyan-900/20' : 'border-gray-700 bg-gray-800'}`}
+                                    >
+                                        <span className="text-2xl">{w.label.split(' ')[0]}</span>
+                                        <span className="text-sm font-bold">{w.label.split(' ')[1]}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+
+                        {activeTab === 'diff' && (
+                            <div className="space-y-2">
+                                {difficulties.map(d => (
+                                    <button 
+                                        key={d.id}
+                                        onClick={() => setSettings({...settings, difficulty: d.id})}
+                                        className={`w-full p-4 rounded border flex justify-between items-center ${settings.difficulty === d.id ? 'border-cyan-400 bg-cyan-900/20' : 'border-gray-700 bg-gray-800'}`}
+                                    >
+                                        <span className="font-bold">{d.label}</span>
+                                        <span className="text-xs text-gray-400">Multiplier: {d.mult}x</span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+
+                    {/* Start Button */}
+                    <div className="p-4 bg-gray-800 border-t border-gray-700">
+                        <button 
+                            onClick={() => { AudioSys.playBoost(); onStartGame(); }}
+                            className="w-full py-4 bg-gradient-to-r from-cyan-600 to-blue-600 rounded-lg font-bold text-xl shadow-lg hover:shadow-cyan-500/50 transition-all btn-press"
+                        >
+                            RACE START
+                        </button>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- GAME COMPONENT ---
+        const Game = ({ settings, onGameOver, onPause }) => {
+            const mountRef = useRef(null);
+            const [score, setScore] = useState(0);
+            const [gameActive, setGameActive] = useState(true);
+            
+            // Game State Refs (for loop performance)
+            const state = useRef({
+                playerX: 0,
+                speed: 0,
+                baseSpeed: 0.5,
+                distance: 0,
+                traffic: [],
+                particles: [],
+                boostPads: [],
+                pedestrians: [],
+                trafficLight: 'green', // green, red, yellow
+                trafficLightTimer: 0,
+                lastTime: 0
+            });
+
+            // Initialize Three.js
+            useEffect(() => {
+                if (!mountRef.current) return;
+
+                // Scene Setup
+                const scene = new THREE.Scene();
+                const fogColor = settings.weather === 'snow' ? 0xffffff : (settings.weather === 'sunset' ? 0xffaa00 : 0x050510);
+                scene.background = new THREE.Color(fogColor);
+                scene.fog = new THREE.FogExp2(fogColor, 0.02);
+
+                const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+                camera.position.set(0, 3, 6);
+                camera.lookAt(0, 0, -5);
+
+                const renderer = new THREE.WebGLRenderer({ antialias: true });
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                renderer.shadowMap.enabled = true;
+                mountRef.current.appendChild(renderer.domElement);
+
+                // Lighting
+                const ambientLight = new THREE.AmbientLight(0x404040, settings.weather === 'night' ? 0.5 : 1.5);
+                scene.add(ambientLight);
+                
+                const dirLight = new THREE.DirectionalLight(0xffffff, settings.weather === 'sunset' ? 1 : 0.5);
+                dirLight.position.set(10, 10, 5);
+                dirLight.castShadow = true;
+                scene.add(dirLight);
+
+                // Environment
+                const roadGeo = new THREE.PlaneGeometry(20, 200);
+                const roadMat = new THREE.MeshStandardMaterial({ 
+                    color: 0x222222, 
+                    roughness: settings.weather === 'rain' ? 0.1 : 0.8,
+                    metalness: settings.weather === 'rain' ? 0.9 : 0.2
+                });
+                const road = new THREE.Mesh(roadGeo, roadMat);
+                road.rotation.x = -Math.PI / 2;
+                road.position.z = -50;
+                road.receiveShadow = true;
+                scene.add(road);
+
+                // Lane Markers
+                const lineGeo = new THREE.PlaneGeometry(0.2, 200);
+                const lineMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+                const line1 = new THREE.Mesh(lineGeo, lineMat);
+                line1.rotation.x = -Math.PI / 2;
+                line1.position.set(-3, 0.01, -50);
+                const line2 = new THREE.Mesh(lineGeo, lineMat);
+                line2.rotation.x = -Math.PI / 2;
+                line2.position.set(3, 0.01, -50);
+                scene.add(line1, line2);
+
+                // Player Car
+                const isWeapon = settings.scoreUnlocked && settings.carType === 'weapon';
+                const playerCar = createCarMesh(settings.carType, settings.carColor, isWeapon);
+                playerCar.castShadow = true;
+                scene.add(playerCar);
+
+                // Weather Systems
+                let rainSystem, snowSystem;
+                if (settings.weather === 'rain') {
+                    const rainGeo = new THREE.BufferGeometry();
+                    const rainCount = 5000;
+                    const posArray = new Float32Array(rainCount * 3);
+                    for(let i=0; i<rainCount*3; i++) posArray[i] = (Math.random() - 0.5) * 40;
+                    rainGeo.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+                    const rainMat = new THREE.PointsMaterial({ color: 0xaaaaaa, size: 0.1, transparent: true });
+                    rainSystem = new THREE.Points(rainGeo, rainMat);
+                    scene.add(rainSystem);
+                } else if (settings.weather === 'snow') {
+                    const snowGeo = new THREE.BufferGeometry();
+                    const snowCount = 2000;
+                    const posArray = new Float32Array(snowCount * 3);
+                    for(let i=0; i<snowCount*3; i++) posArray[i] = (Math.random() - 0.5) * 40;
+                    snowGeo.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+                    const snowMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.2 });
+                    snowSystem = new THREE.Points(snowGeo, snowMat);
+                    scene.add(snowSystem);
+                }
+
+                // Traffic Light Model
+                const tlGeo = new THREE.BoxGeometry(1, 2, 0.5);
+                const tlMat = new THREE.MeshStandardMaterial({ color: 0x333333 });
+                const trafficLightPole = new THREE.Mesh(tlGeo, tlMat);
+                trafficLightPole.position.set(8, 2, -20);
+                scene.add(trafficLightPole);
+                
+                const tlLightGeo = new THREE.SphereGeometry(0.3);
+                const tlRed = new THREE.Mesh(tlLightGeo, new THREE.MeshBasicMaterial({ color: 0xff0000 }));
+                tlRed.position.set(8, 2.5, -19.8);
+                scene.add(tlRed);
+                const tlGreen = new THREE.Mesh(tlLightGeo, new THREE.MeshBasicMaterial({ color: 0x00ff00 }));
+                tlGreen.position.set(8, 1.5, -19.8);
+                scene.add(tlGreen);
+
+
+                // Game Loop Variables
+                let animationId;
+                const clock = new THREE.Clock();
+
+                const spawnTraffic = () => {
+                    const lanes = [-4, 0, 4];
+                    const lane = lanes[Math.floor(Math.random() * lanes.length)];
+                    const type = Math.random() > 0.5 ? 'sedan' : 'supercar';
+                    const color = Math.random() * 0xffffff;
+                    const enemy = createCarMesh(type, color, false);
+                    enemy.position.set(lane, 0, -100 - Math.random() * 50);
+                    enemy.userData = { speed: 0.2 + Math.random() * 0.2, type: 'traffic' };
+                    scene.add(enemy);
+                    state.current.traffic.push(enemy);
+                };
+
+                const spawnPedestrian = () => {
+                    const side = Math.random() > 0.5 ? 1 : -1;
+                    const pedGeo = new THREE.CapsuleGeometry(0.3, 1, 4, 8);
+                    const pedMat = new THREE.MeshStandardMaterial({ color: 0xffaa00 });
+                    const ped = new THREE.Mesh(pedGeo, pedMat);
+                    ped.position.set(side * 6 + (Math.random()*2), 0.5, -100);
+                    ped.userData = { speed: 0.1, type: 'pedestrian' };
+                    scene.add(ped);
+                    state.current.pedestrians.push(ped);
+                };
+
+                const spawnBoost = () => {
+                    const lanes = [-4, 0, 4];
+                    const lane = lanes[Math.floor(Math.random() * lanes.length)];
+                    const boostGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.1, 8);
+                    const boostMat = new THREE.MeshBasicMaterial({ color: 0x00ffff });
+                    const boost = new THREE.Mesh(boostGeo, boostMat);
+                    boost.rotation.x = Math.PI / 2;
+                    boost.position.set(lane, 0.1, -100);
+                    scene.add(boost);
+                    state.current.boostPads.push(boost);
+                };
+
+                // Input Handling
+                const handleKeyDown = (e) => {
+                    if (!gameActive) return;
+                    if (e.key === 'ArrowLeft' || e.key === 'a') state.current.playerX = Math.max(state.current.playerX - 4, -4);
+                    if (e.key === 'ArrowRight' || e.key === 'd') state.current.playerX = Math.min(state.current.playerX + 4, 4);
+                    if (e.key === 'ArrowUp' || e.key === 'w') state.current.speed = Math.min(state.current.speed + 0.5, 2.0);
+                };
+                
+                // Touch Handling
+                let touchStartX = 0;
+                let touchStartY = 0;
+                const handleTouchStart = (e) => {
+                    touchStartX = e.touches[0].clientX;
+                    touchStartY = e.touches[0].clientY;
+                };
+                const handleTouchEnd = (e) => {
+                    if (!gameActive) return;
+                    const diffX = e.changedTouches[0].clientX - touchStartX;
+                    const diffY = e.changedTouches[0].clientY - touchStartY;
+                    
+                    if (Math.abs(diffX) > Math.abs(diffY)) {
+                        // Horizontal
+                        if (diffX > 30) state.current.playerX = Math.min(state.current.playerX + 4, 4);
+                        else if (diffX < -30) state.current.playerX = Math.max(state.current.playerX - 4, -4);
+                    } else {
+                        // Vertical
+                        if (diffY < -30) state.current.speed = Math.min(state.current.speed + 0.5, 2.0);
+                    }
+                };
+
+                window.addEventListener('keydown', handleKeyDown);
+                window.addEventListener('touchstart', handleTouchStart);
+                window.addEventListener('touchend', handleTouchEnd);
+
+                const animate = () => {
+                    animationId = requestAnimationFrame(animate);
+                    const delta = clock.getDelta();
+                    const time = clock.getElapsedTime();
+
+                    if (!gameActive) return;
+
+                    // Difficulty Multiplier
+                    const diffMult = settings.difficulty === 'hard' ? 1.5 : (settings.difficulty === 'easy' ? 0.8 : 1.0);
+                    
+                    // Base Speed Logic
+                    state.current.baseSpeed = 0.4 * diffMult;
+                    if (state.current.speed > state.current.baseSpeed) {
+                        state.current.speed -= 0.01; // Decay boost
+                    } else {
+                        state.current.speed = state.current.baseSpeed;
+                    }
+
+                    // Player Movement (Lerp)
+                    playerCar.position.x += (state.current.playerX - playerCar.position.x) * 5 * delta;
+                    playerCar.position.z = 0; // Fixed Z
+                    
+                    // Car Tilt
+                    playerCar.rotation.z = (playerCar.position.x - state.current.playerX) * 0.1;
+                    playerCar.rotation.y = (state.current.playerX - playerCar.position.x) * 0.05;
+
+                    // Move World (Illusion of speed)
+                    const moveSpeed = state.current.speed * diffMult;
+                    state.current.distance += moveSpeed;
+
+                    // Traffic Logic
+                    if (Math.random() < 0.02 * diffMult) spawnTraffic();
+                    state.current.traffic.forEach((car, idx) => {
+                        car.position.z += (car.userData.speed + moveSpeed) * 0.5; // Relative speed
+                        if (car.position.z > 10) {
+                            scene.remove(car);
+                            state.current.traffic.splice(idx, 1);
+                            setScore(s => s + 10); // Score for passing cars
+                        }
+                        
+                        // Collision
+                        if (Math.abs(car.position.z - playerCar.position.z) < 2 && Math.abs(car.position.x - playerCar.position.x) < 1.5) {
+                            if (isWeapon) {
+                                // Push traffic
+                                car.position.x += (car.position.x - playerCar.position.x) * 0.5;
+                                AudioSys.playCrash();
+                            } else {
+                                // Slow down
+                                state.current.speed = 0.1;
+                                AudioSys.playCrash();
+                                // Shake camera
+                                camera.position.x = (Math.random() - 0.5) * 0.5;
+                            }
+                        }
+                    });
+
+                    // Pedestrian Logic
+                    if (Math.random() < 0.01) spawnPedestrian();
+                    state.current.pedestrians.forEach((ped, idx) => {
+                        ped.position.z += (0.1 + moveSpeed);
+                        if (ped.position.z > 10) {
+                            scene.remove(ped);
+                            state.current.pedestrians.splice(idx, 1);
+                        }
+                        // Collision
+                        if (Math.abs(ped.position.z - playerCar.position.z) < 1 && Math.abs(ped.position.x - playerCar.position.x) < 1) {
+                            setGameActive(false);
+                            AudioSys.playGameOver();
+                            onGameOver(score);
+                        }
+                    });
+
+                    // Boost Pads
+                    if (Math.random() < 0.005) spawnBoost();
+                    state.current.boostPads.forEach((pad, idx) => {
+                        pad.rotation.z += 0.1;
+                        pad.position.z += moveSpeed;
+                        if (pad.position.z > 10) {
+                            scene.remove(pad);
+                            state.current.boostPads.splice(idx, 1);
+                        }
+                        if (Math.abs(pad.position.z - playerCar.position.z) < 1 && Math.abs(pad.position.x - playerCar.position.x) < 1.5) {
+                            state.current.speed = 2.0;
+                            AudioSys.playBoost();
+                            scene.remove(pad);
+                            state.current.boostPads.splice(idx, 1);
+                            setScore(s => s + 50);
+                        }
+                    });
+
+                    // Weather Particles
+                    if (rainSystem) {
+                        const positions = rainSystem.geometry.attributes.position.array;
+                        for(let i=1; i<positions.length; i+=3) {
+                            positions[i] -= 0.5;
+                            if (positions[i] < 0) positions[i] = 20;
+                        }
+                        rainSystem.geometry.attributes.position.needsUpdate = true;
+                    }
+                    if (snowSystem) {
+                        const positions = snowSystem.geometry.attributes.position.array;
+                        for(let i=1; i<positions.length; i+=3) {
+                            positions[i] -= 0.1;
+                            positions[i-1] += Math.sin(time + positions[i]) * 0.02;
+                            if (positions[i] < 0) positions[i] = 20;
+                        }
+                        snowSystem.geometry.attributes.position.needsUpdate = true;
+                    }
+
+                    // Traffic Light Logic
+                    state.current.trafficLightTimer += delta;
+                    if (state.current.trafficLightTimer > 5) {
+                        state.current.trafficLightTimer = 0;
+                        const rand = Math.random();
+                        if (rand < 0.3) state.current.trafficLight = 'red';
+                        else if (rand < 0.5) state.current.trafficLight = 'yellow';
+                        else state.current.trafficLight = 'green';
+                        
+                        // Update visuals
+                        tlRed.material.color.setHex(state.current.trafficLight === 'red' ? 0xff0000 : 0x330000);
+                        tlGreen.material.color.setHex(state.current.trafficLight === 'green' ? 0x00ff00 : 0x003300);
+                    }
+
+                    renderer.render(scene, camera);
+                };
+
+                animate();
+
+                return () => {
+                    window.removeEventListener('keydown', handleKeyDown);
+                    window.removeEventListener('touchstart', handleTouchStart);
+                    window.removeEventListener('touchend', handleTouchEnd);
+                    cancelAnimationFrame(animationId);
+                    if (mountRef.current) mountRef.current.innerHTML = '';
+                };
+            }, []);
+
+            return (
+                <div className="relative w-full h-screen bg-black">
+                    <div ref={mountRef} className="w-full h-full"></div>
+                    
+                    {/* HUD */}
+                    <div className="absolute top-0 left-0 w-full p-4 flex justify-between items-start pointer-events-none">
+                        <div className="bg-black/50 backdrop-blur px-4 py-2 rounded border border-cyan-500/50">
+                            <div className="text-xs text-cyan-300">SCORE</div>
+                            <div className="text-2xl font-bold text-white glow-text">{score}</div>
+                        </div>
+                        
+                        <button 
+                            onClick={() => { setGameActive(false); onPause(); }}
+                            className="pointer-events-auto bg-black/50 backdrop-blur p-3 rounded-full border border-gray-600 text-white hover:bg-gray-700"
+                        >
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                                <rect x="6" y="4" width="4" height="16"></rect>
+                                <rect x="14" y="4" width="4" height="16"></rect>
+                            </svg>
+                        </button>
+                    </div>
+
+                    {/* Boost Indicator */}
+                    <div className="absolute bottom-4 left-4 pointer-events-none">
+                         <div className="w-32 h-2 bg-gray-800 rounded overflow-hidden border border-gray-600">
+                             <div className="h-full bg-cyan-500 animate-pulse" style={{ width: '100%' }}></div>
+                         </div>
+                         <div className="text-xs text-cyan-400 mt-1">BOOST READY</div>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- PAUSE MENU ---
+        const PauseMenu = ({ onResume, onRestart, onMainMenu }) => (
+            <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center">
+                <div className="bg-gray-900 border border-cyan-500 p-8 rounded-lg shadow-[0_0_30px_rgba(6,182,212,0.3)] w-64 text-center space-y-4">
+                    <h2 className="text-2xl font-bold text-white mb-6">PAUSED</h2>
+                    <button onClick={onResume} className="w-full py-3 bg-cyan-600 hover:bg-cyan-500 text-white font-bold rounded transition-colors">RESUME</button>
+                    <button onClick={onRestart} className="w-full py-3 bg-gray-700 hover:bg-gray-600 text-white font-bold rounded transition-colors">RESTART</button>
+                    <button onClick={onMainMenu} className="w-full py-3 bg-red-900/50 hover:bg-red-800 text-red-200 font-bold rounded transition-colors">MAIN MENU</button>
+                </div>
+            </div>
+        );
+
+        // --- GAME OVER SCREEN ---
+        const GameOverScreen = ({ score, onRestart, onMainMenu }) => (
+            <div className="absolute inset-0 bg-black/90 z-50 flex flex-col items-center justify-center p-6 text-center">
+                <h1 className="text-5xl font-bold text-red-500 mb-2 glow-text">CRASHED!</h1>
+                <p className="text-gray-400 mb-8">You hit a pedestrian.</p>
+                
+                <div className="bg-gray-800 p-6 rounded-lg border border-gray-700 w-full max-w-xs mb-8">
+                    <div className="text-sm text-gray-400">FINAL SCORE</div>
+                    <div className="text-4xl font-bold text-white">{score}</div>
+                    {score >= 100 && <div className="text-cyan-400 text-xs mt-2 animate-pulse">WEAPON CAR UNLOCKED!</div>}
+                </div>
+
+                <div className="space-y-3 w-full max-w-xs">
+                    <button onClick={onRestart} className="w-full py-4 bg-cyan-600 hover:bg-cyan-500 text-white font-bold rounded shadow-lg transition-all btn-press">TRY AGAIN</button>
+                    <button onClick={onMainMenu} className="w-full py-4 bg-gray-800 hover:bg-gray-700 text-white font-bold rounded border border-gray-600 transition-all btn-press">MAIN MENU</button>
+                </div>
+            </div>
+        );
+
+        // --- MAIN APP CONTAINER ---
+        const App = () => {
+            const [screen, setScreen] = useState('intro'); // intro, menu, game
+            const [pause, setPause] = useState(false);
+            const [finalScore, setFinalScore] = useState(0);
+            
+            const [settings, setSettings] = useState({
+                weather: 'night',
+                difficulty: 'medium',
+                carType: 'sedan',
+                carColor: '#ff0000',
+                scoreUnlocked: false // Persistent unlock state (simulated)
+            });
+
+            const handleStartGame = () => {
+                setScreen('game');
+                setPause(false);
+            };
+
+            const handleGameOver = (score) => {
+                setFinalScore(score);
+                if (score >= 100) {
+                    setSettings(prev => ({ ...prev, scoreUnlocked: true }));
+                }
+                setScreen('gameover');
+            };
+
+            return (
+                <div className="w-full h-screen bg-black overflow-hidden relative">
+                    {screen === 'intro' && <IntroScreen onStart={() => setScreen('menu')} />}
+                    
+                    {screen === 'menu' && (
+                        <MainMenu 
+                            settings={settings} 
+                            setSettings={setSettings} 
+                            onStartGame={handleStartGame} 
+                        />
+                    )}
+
+                    {screen === 'game' && (
+                        <>
+                            <Game 
+                                settings={settings} 
+                                onGameOver={handleGameOver}
+                                onPause={() => setPause(true)}
+                            />
+                            {pause && (
+                                <PauseMenu 
+                                    onResume={() => setPause(false)}
+                                    onRestart={() => { setPause(false); setScreen('game'); }}
+                                    onMainMenu={() => setScreen('menu')}
+                                />
+                            )}
+                        </>
+                    )}
+
+                    {screen === 'gameover' && (
+                        <GameOverScreen 
+                            score={finalScore} 
+                            onRestart={handleStartGame} 
+                            onMainMenu={() => setScreen('menu')} 
+                        />
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
+
